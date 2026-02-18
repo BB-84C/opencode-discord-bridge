@@ -1,0 +1,6 @@
+{
+  "machineName": "MyMachine",
+  "notifyUserId": "",
+  "workspaceDir": "D:\\path\\to\\workspace",
+  "bridgeDir": "D:\\path\\to\\workspace\\tools\\opencode_discord_bridge"
+}

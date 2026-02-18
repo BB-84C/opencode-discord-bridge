@@ -1,0 +1,6 @@
+node_modules/
+.env
+bridge.config.json
+.run/
+PLAN.md
+IMPLEMENTATION.md
