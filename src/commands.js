@@ -302,7 +302,8 @@ async function handleSlashCommand(input) {
     interaction,
     config,
     stateStore,
-    api
+    api,
+    enrichPromptText
   } = input;
 
   const state = stateStore.get(interaction.channelId);
@@ -529,7 +530,10 @@ async function handleSlashCommand(input) {
     if (!prompt) {
       return "Usage: /ask prompt:<message>";
     }
-    await api.promptAsync(state.selectedSessionId, prompt);
+    const promptText = enrichPromptText
+      ? await enrichPromptText({ interaction, prompt })
+      : prompt;
+    await api.promptAsync(state.selectedSessionId, promptText);
     state.askStreamUntilBySession[state.selectedSessionId] = Date.now() + config.askFollowupTimeoutMs;
     return `Queued prompt on ${state.selectedSessionId}.`;
   }

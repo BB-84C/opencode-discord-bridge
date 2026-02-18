@@ -44,6 +44,7 @@ const QUESTION_MULTI_CUSTOM_MODAL_PREFIX = "qmcm:";
 const QUESTION_MODAL_PREFIX = "qmod:";
 const QUESTION_MODAL_INPUT_ID = "answer";
 const QUESTION_CUSTOM_OPTION_VALUE = "__custom__";
+const ROLE_PERMISSION_POLICY_FILE = path.join(__dirname, "..", "ROLE_PERMISSION_POLICY.md");
 
 function ts() {
   return new Date().toISOString();
@@ -100,6 +101,71 @@ function withNotifyMention(text, notifyUserId) {
     return `<@${mentionId}>`;
   }
   return `<@${mentionId}>\n${body}`;
+}
+
+async function getRolePermissionPolicy(cache, forceReload) {
+  const now = Date.now();
+  const force = forceReload === true;
+  if (!force && cache.loadedAt && now - cache.loadedAt < 1200) {
+    return cache.text;
+  }
+
+  cache.loadedAt = now;
+
+  try {
+    const stat = await fs.stat(ROLE_PERMISSION_POLICY_FILE);
+    if (!force && cache.mtimeMs === Number(stat.mtimeMs || 0) && cache.text) {
+      return cache.text;
+    }
+
+    const text = String(await fs.readFile(ROLE_PERMISSION_POLICY_FILE, "utf8") || "").trim();
+    cache.text = text;
+    cache.mtimeMs = Number(stat.mtimeMs || 0);
+    return cache.text;
+  } catch {
+    cache.text = "";
+    cache.mtimeMs = 0;
+    return "";
+  }
+}
+
+function parsePolicyRolePriority(policyText) {
+  const text = String(policyText || "");
+  if (!text) {
+    return [];
+  }
+
+  const explicit = text.match(/`([^`]+)`\s*>\s*`([^`]+)`\s*>\s*`([^`]+)`/);
+  if (explicit) {
+    return [explicit[1], explicit[2], explicit[3]]
+      .map((name) => String(name || "").trim())
+      .filter(Boolean);
+  }
+
+  const fromProfiles = [...text.matchAll(/^-\s*`([^`]+)`\s*$/gm)]
+    .map((match) => String(match[1] || "").trim())
+    .filter(Boolean);
+  return fromProfiles;
+}
+
+function derivePolicyProfile(policyText, roleNames) {
+  const names = new Set((Array.isArray(roleNames) ? roleNames : []).map((name) => String(name || "").trim().toLowerCase()));
+  if (names.size === 0) {
+    return "unmatched";
+  }
+
+  const priority = parsePolicyRolePriority(policyText)
+    .map((name) => String(name || "").trim())
+    .filter(Boolean);
+
+  for (const role of priority) {
+    if (names.has(role.toLowerCase())) {
+      return role;
+    }
+  }
+
+  const first = [...names][0] || "";
+  return first || "unmatched";
 }
 
 function formatCursorMarker(sessionId, stopMessageId) {
@@ -215,6 +281,117 @@ async function buildImagePartsFromMessage(message) {
     parts,
     skipped
   };
+}
+
+async function resolveRoleNames(guild, member, userId) {
+  if (member?.roles?.cache && typeof member.roles.cache.values === "function") {
+    return [...member.roles.cache.values()]
+      .map((role) => String(role?.name || "").trim())
+      .filter((name) => name && name !== "@everyone")
+      .sort((a, b) => a.localeCompare(b));
+  }
+
+  const roleIds = Array.isArray(member?.roles)
+    ? member.roles.map((id) => String(id || "").trim()).filter(Boolean)
+    : [];
+  if (roleIds.length > 0 && guild) {
+    const roles = await guild.roles.fetch().catch(() => null);
+    if (roles) {
+      return roleIds
+        .map((id) => roles.get(id))
+        .map((role) => String(role?.name || "").trim())
+        .filter((name) => name && name !== "@everyone")
+        .sort((a, b) => a.localeCompare(b));
+    }
+  }
+
+  if (guild && userId) {
+    const fetched = await guild.members.fetch(userId).catch(() => null);
+    if (fetched?.roles?.cache && typeof fetched.roles.cache.values === "function") {
+      return [...fetched.roles.cache.values()]
+        .map((role) => String(role?.name || "").trim())
+        .filter((name) => name && name !== "@everyone")
+        .sort((a, b) => a.localeCompare(b));
+    }
+  }
+
+  return [];
+}
+
+async function buildUserContextTextFromMessage(message, content, imageCount, rolePolicyCache) {
+  const username = String(message?.author?.username || "unknown").trim() || "unknown";
+  const userId = String(message?.author?.id || "").trim();
+  const nickname = String(message?.member?.nickname || "").trim();
+  const displayName = String(nickname || message?.member?.displayName || username).trim() || username;
+  const roleNames = await resolveRoleNames(message?.guild, message?.member, userId);
+  const roleText = roleNames.length > 0 ? roleNames.join(" / ") : "none";
+  const policyText = await getRolePermissionPolicy(rolePolicyCache || { loadedAt: 0, mtimeMs: 0, text: "" }, false);
+  const profile = derivePolicyProfile(policyText, roleNames);
+  const text = String(content || "").trim();
+  const messageText = text || (imageCount > 0 ? `(no text; ${imageCount} image attachment(s))` : "(empty)");
+
+  const lines = [
+    "[DISCORD_USER_CONTEXT]",
+    `display_name: ${displayName}`,
+    `role_labels: ${roleText}`,
+    `policy_profile: ${profile}`,
+    "[/DISCORD_USER_CONTEXT]",
+    ""
+  ];
+
+  if (policyText) {
+    lines.push("[ROLE_PERMISSION_POLICY]");
+    lines.push(policyText);
+    lines.push("[/ROLE_PERMISSION_POLICY]");
+    lines.push("");
+  }
+
+  lines.push(
+    "",
+    "[USER_MESSAGE]",
+    messageText,
+    "[/USER_MESSAGE]"
+  );
+
+  return lines.join("\n");
+}
+
+async function buildUserContextTextFromInteraction(interaction, content, rolePolicyCache) {
+  const username = String(interaction?.user?.username || "unknown").trim() || "unknown";
+  const userId = String(interaction?.user?.id || "").trim();
+  const member = interaction?.member || null;
+  const nickname = String(member?.nickname || "").trim();
+  const displayName = String(nickname || member?.displayName || username).trim() || username;
+  const roleNames = await resolveRoleNames(interaction?.guild, member, userId);
+  const roleText = roleNames.length > 0 ? roleNames.join(" / ") : "none";
+  const policyText = await getRolePermissionPolicy(rolePolicyCache || { loadedAt: 0, mtimeMs: 0, text: "" }, false);
+  const profile = derivePolicyProfile(policyText, roleNames);
+  const text = String(content || "").trim() || "(empty)";
+
+  const lines = [
+    "[DISCORD_USER_CONTEXT]",
+    `display_name: ${displayName}`,
+    `role_labels: ${roleText}`,
+    `policy_profile: ${profile}`,
+    "[/DISCORD_USER_CONTEXT]",
+    ""
+  ];
+
+  if (policyText) {
+    lines.push("[ROLE_PERMISSION_POLICY]");
+    lines.push(policyText);
+    lines.push("[/ROLE_PERMISSION_POLICY]");
+    lines.push("");
+  }
+
+  lines.push(
+    "",
+    "[USER_MESSAGE]",
+    text,
+    "[/USER_MESSAGE]"
+  );
+
+  return lines.join("\n");
 }
 
 function isGuildTextChannel(channel) {
@@ -960,6 +1137,11 @@ async function main() {
 
   const runtimeStatePath = path.join(__dirname, "..", ".run", "runtime-state.json");
   const runtimeState = await loadRuntimeState(runtimeStatePath);
+  const rolePolicyCache = {
+    loadedAt: 0,
+    mtimeMs: 0,
+    text: ""
+  };
   const runtimeCursorByChannelSession =
     (runtimeState && typeof runtimeState.lastDeliveredStopMessageIdByChannelSession === "object"
       ? runtimeState.lastDeliveredStopMessageIdByChannelSession
@@ -2143,6 +2325,7 @@ async function main() {
         await remapManagedChannelsToDirectoryCategories(controlChannel);
 
         await ensureControlSession();
+        await getRolePermissionPolicy(rolePolicyCache, true);
         await syncPendingRequestsFromApi();
 
         const controlState = stateStore.get(controlChannelId);
@@ -2630,7 +2813,8 @@ async function main() {
           interaction,
           config,
           stateStore,
-          api
+          api,
+          enrichPromptText: async ({ interaction, prompt }) => buildUserContextTextFromInteraction(interaction, prompt, rolePolicyCache)
         });
 
         const chunks = splitMessage(text);
@@ -2656,7 +2840,8 @@ async function main() {
         interaction,
         config,
         stateStore,
-        api
+        api,
+        enrichPromptText: async ({ interaction, prompt }) => buildUserContextTextFromInteraction(interaction, prompt, rolePolicyCache)
       });
 
       const chunks = splitMessage(text);
@@ -2700,15 +2885,6 @@ async function main() {
       return;
     }
 
-    const promptParts = [];
-    if (content) {
-      promptParts.push({
-        type: "text",
-        text: content
-      });
-    }
-    promptParts.push(...imagePayload.parts);
-
     try {
       if (controlChannelId && message.channelId === controlChannelId) {
         if (!controlSessionId) {
@@ -2728,7 +2904,21 @@ async function main() {
           return;
         }
 
-        await api.promptAsyncParts(controlSessionId, promptParts, {
+        const controlContextText = await buildUserContextTextFromMessage(
+          message,
+          content,
+          imagePayload.parts.length,
+          rolePolicyCache
+        );
+        const controlPromptParts = [
+          {
+            type: "text",
+            text: controlContextText
+          },
+          ...imagePayload.parts
+        ];
+
+        await api.promptAsyncParts(controlSessionId, controlPromptParts, {
           system: buildControlSystemPrompt()
         });
         const queuedText = imagePayload.parts.length > 0
@@ -2762,7 +2952,21 @@ async function main() {
         return;
       }
 
-      await api.promptAsyncParts(sessionId, promptParts);
+      const sessionContextText = await buildUserContextTextFromMessage(
+        message,
+        content,
+        imagePayload.parts.length,
+        rolePolicyCache
+      );
+      const sessionPromptParts = [
+        {
+          type: "text",
+          text: sessionContextText
+        },
+        ...imagePayload.parts
+      ];
+
+      await api.promptAsyncParts(sessionId, sessionPromptParts);
       const queuedText = imagePayload.parts.length > 0
         ? `Queued prompt on ${sessionId} with ${imagePayload.parts.length} image(s).`
         : `Queued prompt on ${sessionId}.`;
@@ -3059,6 +3263,8 @@ async function main() {
           if (info.role !== "assistant" || info.finish !== "stop") {
             return;
           }
+
+          await getRolePermissionPolicy(rolePolicyCache, false);
 
           const stopMessageId = info.id || "";
           if (!stopMessageId) {
