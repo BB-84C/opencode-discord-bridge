@@ -70,6 +70,45 @@ function pickString(...values) {
   return "";
 }
 
+function resolveOpencodeCliPath(env = process.env, platform = process.platform, exists = fs.existsSync) {
+  const configured = String(env.OPENCODE_BIN || "").trim();
+  if (configured) {
+    return configured;
+  }
+
+  if (platform === "win32") {
+    const appData = String(env.APPDATA || "").trim();
+    if (appData) {
+      const npmCmd = path.join(appData, "npm", "opencode.cmd");
+      if (exists(npmCmd)) {
+        return npmCmd;
+      }
+    }
+    return "opencode.cmd";
+  }
+
+  return "opencode";
+}
+
+function buildOpencodeSpawnSpec(cliPath, args = [], platform = process.platform) {
+  const command = String(cliPath || "").trim();
+  const cleanArgs = Array.isArray(args) ? args.map((item) => String(item)) : [];
+
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(command)) {
+    return {
+      command,
+      args: cleanArgs,
+      options: { shell: true }
+    };
+  }
+
+  return {
+    command,
+    args: cleanArgs,
+    options: {}
+  };
+}
+
 function loadConfig() {
   const fileConfig = loadBridgeLocalConfig();
 
@@ -104,6 +143,7 @@ function loadConfig() {
     notifyUserId,
     bridgeDir,
     workspaceDir,
+    opencodeCliPath: resolveOpencodeCliPath(),
     enableNaturalChat: parseBooleanEnv("DISCORD_ENABLE_NATURAL_CHAT", false),
     opencodeBaseUrl: (process.env.OPENCODE_BASE_URL || "http://127.0.0.1:4096").replace(/\/$/, ""),
     opencodeBasicUser: process.env.OPENCODE_BASIC_USER || "",
@@ -122,5 +162,7 @@ function loadConfig() {
 }
 
 module.exports = {
-  loadConfig
+  loadConfig,
+  resolveOpencodeCliPath,
+  buildOpencodeSpawnSpec
 };

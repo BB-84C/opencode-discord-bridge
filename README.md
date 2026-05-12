@@ -85,6 +85,7 @@ Get-Content .\.run\bridge.err.log -Wait
 - Set `DISCORD_CONTROL_CHANNEL_ID` (preferred) or `DISCORD_CONTROL_CHANNEL_NAME` to define the main control channel.
 - Optional: set `DISCORD_CONTROL_SESSION_ID` to pin a specific long-lived control session.
 - Set `DISCORD_ENABLE_NATURAL_CHAT=true` to enable message-based routing (control + launched session channels).
+- If the preferred `OPENCODE_PORT` is unavailable, `bootstrap.ps1` now chooses a temporary runtime fallback port without rewriting `.env`; use `bootstrap.ps1 status` to see the live target.
 - Set `DISCORD_NOTIFY_CHANNEL_IDS` (preferred) or `DISCORD_NOTIFY_CHANNEL_NAME` (fallback) to post a "bridge restarted" message on startup.
 - Optional local config file (`bridge.config.json`) fields:
   - `machineName` for category naming prefix

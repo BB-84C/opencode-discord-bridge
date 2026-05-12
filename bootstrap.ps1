@@ -14,6 +14,7 @@ $OpenCodeOutLog = Join-Path $RunDir "opencode.out.log"
 $OpenCodeErrLog = Join-Path $RunDir "opencode.err.log"
 $BridgeOutLog = Join-Path $RunDir "bridge.out.log"
 $BridgeErrLog = Join-Path $RunDir "bridge.err.log"
+$RuntimeTargetFile = Join-Path $RunDir "opencode-runtime.json"
 $EnvFile = Join-Path $ScriptRoot ".env"
 
 if (-not (Test-Path $RunDir)) {
@@ -72,6 +73,24 @@ function Build-BaseUrl([int]$Port) {
   return "http://127.0.0.1:$Port"
 }
 
+function Test-PortBindable([int]$Port) {
+  $listener = $null
+  try {
+    $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+    $listener.Start()
+    return $true
+  } catch {
+    return $false
+  } finally {
+    if ($null -ne $listener) {
+      try {
+        $listener.Stop()
+      } catch {
+      }
+    }
+  }
+}
+
 function Is-LocalPortListening([int]$Port) {
   try {
     $listener = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction Stop | Select-Object -First 1
@@ -103,10 +122,77 @@ function Find-HealthyApiPort([int]$StartPort, [int]$EndPort) {
 
 function Find-FreePort([int]$StartPort, [int]$EndPort) {
   for ($p = $StartPort; $p -le $EndPort; $p++) {
-    if (-not (Is-LocalPortListening $p)) {
+    if (Test-PortBindable $p) {
       return $p
     }
   }
+  return $null
+}
+
+function Get-RuntimeTarget() {
+  if (-not (Test-Path $RuntimeTargetFile)) {
+    return $null
+  }
+
+  try {
+    $raw = Get-Content -Path $RuntimeTargetFile -Raw
+    $parsed = $raw | ConvertFrom-Json
+    if (-not $parsed) {
+      return $null
+    }
+
+    $runtimePort = 0
+    [void][int]::TryParse([string]$parsed.runtimePort, [ref]$runtimePort)
+    $preferredPort = 0
+    [void][int]::TryParse([string]$parsed.preferredPort, [ref]$preferredPort)
+    $runtimeBaseUrl = [string]$parsed.runtimeBaseUrl
+    $preferredBaseUrl = [string]$parsed.preferredBaseUrl
+
+    if (-not $runtimePort -or -not $runtimeBaseUrl) {
+      return $null
+    }
+
+    return @{
+      PreferredPort = $preferredPort
+      PreferredBaseUrl = $preferredBaseUrl
+      RuntimePort = $runtimePort
+      RuntimeBaseUrl = $runtimeBaseUrl
+      UpdatedAt = $parsed.updatedAt
+    }
+  } catch {
+    return $null
+  }
+}
+
+function Set-RuntimeTarget([int]$PreferredPort, [string]$PreferredBaseUrl, [int]$RuntimePort, [string]$RuntimeBaseUrl) {
+  $payload = @{
+    preferredPort = $PreferredPort
+    preferredBaseUrl = $PreferredBaseUrl
+    runtimePort = $RuntimePort
+    runtimeBaseUrl = $RuntimeBaseUrl
+    updatedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  }
+
+  Set-Content -Path $RuntimeTargetFile -Value ($payload | ConvertTo-Json)
+}
+
+function Clear-RuntimeTarget() {
+  Remove-Item -Path $RuntimeTargetFile -ErrorAction SilentlyContinue
+}
+
+function Get-HealthyRuntimeTarget() {
+  $runtimeTarget = Get-RuntimeTarget
+  if (-not $runtimeTarget) {
+    return $null
+  }
+
+  if (Test-OpenCodeApi $runtimeTarget.RuntimeBaseUrl) {
+    return @{
+      Port = [int]$runtimeTarget.RuntimePort
+      BaseUrl = [string]$runtimeTarget.RuntimeBaseUrl
+    }
+  }
+
   return $null
 }
 
@@ -250,7 +336,8 @@ function Start-IfNeeded(
   [string]$FilePath,
   [string[]]$ArgumentList,
   [string]$OutLogPath,
-  [string]$ErrLogPath
+  [string]$ErrLogPath,
+  [hashtable]$Environment = $null
 ) {
   $targetPid = Get-PidFromFile $PidPath
   if ($targetPid -and (Is-PidRunning $targetPid)) {
@@ -258,22 +345,37 @@ function Start-IfNeeded(
     return
   }
 
-  $proc = Start-Process -FilePath $FilePath `
-    -ArgumentList $ArgumentList `
-    -WorkingDirectory $WorkDir `
-    -RedirectStandardOutput $OutLogPath `
-    -RedirectStandardError $ErrLogPath `
-    -WindowStyle Hidden `
-    -PassThru
+  $previous = @{}
+  if ($Environment) {
+    foreach ($entry in $Environment.GetEnumerator()) {
+      $key = [string]$entry.Key
+      $previous[$key] = [Environment]::GetEnvironmentVariable($key, "Process")
+      [Environment]::SetEnvironmentVariable($key, [string]$entry.Value, "Process")
+    }
+  }
+
+  try {
+    $proc = Start-Process -FilePath $FilePath `
+      -ArgumentList $ArgumentList `
+      -WorkingDirectory $WorkDir `
+      -RedirectStandardOutput $OutLogPath `
+      -RedirectStandardError $ErrLogPath `
+      -WindowStyle Hidden `
+      -PassThru
+  } finally {
+    if ($Environment) {
+      foreach ($entry in $Environment.GetEnumerator()) {
+        $key = [string]$entry.Key
+        [Environment]::SetEnvironmentVariable($key, $previous[$key], "Process")
+      }
+    }
+  }
 
   Set-Content -Path $PidPath -Value $proc.Id
   Write-Host "Started $Name (PID $($proc.Id)). Logs: $OutLogPath / $ErrLogPath"
 }
 
-function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
-  $strictPortRaw = (Get-EnvValue -Name "OPENCODE_STRICT_PORT" -Default "false").ToLowerInvariant()
-  $strictPortMode = @("1", "true", "yes", "on") -contains $strictPortRaw
-
+function Start-OpenCodeIfNeeded([int]$PreferredPort, [string]$PreferredBaseUrl, [int]$Port, [string]$BaseUrl) {
   if (Test-OpenCodeApi $BaseUrl) {
     $managedPid = Get-PidFromFile $OpenCodePidFile
     if ($managedPid -and -not (Is-PidRunning $managedPid)) {
@@ -289,6 +391,7 @@ function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
       }
     }
 
+    Set-RuntimeTarget -PreferredPort $PreferredPort -PreferredBaseUrl $PreferredBaseUrl -RuntimePort $Port -RuntimeBaseUrl $BaseUrl
     Write-Host "OpenCode API detected at $BaseUrl"
     return @{ Port = $Port; BaseUrl = $BaseUrl }
   }
@@ -296,8 +399,8 @@ function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
   $targetPort = $Port
   $targetBaseUrl = $BaseUrl
 
-  if (Is-LocalPortListening $Port) {
-    Write-Host "Warning: Port $Port is listening but OpenCode API is unhealthy at $BaseUrl"
+  if ((Is-LocalPortListening $Port) -or (-not (Test-PortBindable $Port))) {
+    Write-Host "Warning: Port $Port is unavailable for OpenCode at $BaseUrl"
     Write-Host "Attempting safe cleanup of managed/orphan OpenCode processes on that port..."
 
     $managedPid = Get-PidFromFile $OpenCodePidFile
@@ -311,20 +414,14 @@ function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
       $targetPort = $Port
       $targetBaseUrl = $BaseUrl
     } else {
-      if ($strictPortMode) {
-        Write-Host "Strict port mode enabled; refusing fallback away from port $Port."
-        return @{ Port = $Port; BaseUrl = $BaseUrl }
-      }
-
-      Write-Host "Port $Port is still occupied by non-managed listener; using fallback logic."
+      Write-Host "Port $Port is still unavailable after cleanup; using temporary runtime fallback."
 
       $healthyAlt = Find-HealthyApiPort -StartPort ($Port + 1) -EndPort ($Port + 30)
       if ($healthyAlt) {
         $targetPort = $healthyAlt
         $targetBaseUrl = Build-BaseUrl $targetPort
         Write-Host "Found healthy OpenCode API on alternate port $targetPort"
-        Set-EnvValue -Name "OPENCODE_PORT" -Value "$targetPort"
-        Set-EnvValue -Name "OPENCODE_BASE_URL" -Value $targetBaseUrl
+        Set-RuntimeTarget -PreferredPort $PreferredPort -PreferredBaseUrl $PreferredBaseUrl -RuntimePort $targetPort -RuntimeBaseUrl $targetBaseUrl
         return @{ Port = $targetPort; BaseUrl = $targetBaseUrl }
       }
 
@@ -336,9 +433,7 @@ function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
 
       $targetPort = $freeAlt
       $targetBaseUrl = Build-BaseUrl $targetPort
-      Write-Host "Auto-switching to free fallback port $targetPort"
-      Set-EnvValue -Name "OPENCODE_PORT" -Value "$targetPort"
-      Set-EnvValue -Name "OPENCODE_BASE_URL" -Value $targetBaseUrl
+      Write-Host "Auto-switching to temporary free fallback port $targetPort"
     }
   }
 
@@ -360,6 +455,7 @@ function Start-OpenCodeIfNeeded([int]$Port, [string]$BaseUrl) {
   for ($i = 0; $i -lt 12; $i++) {
     Start-Sleep -Seconds 1
     if (Test-OpenCodeApi $targetBaseUrl) {
+      Set-RuntimeTarget -PreferredPort $PreferredPort -PreferredBaseUrl $PreferredBaseUrl -RuntimePort $targetPort -RuntimeBaseUrl $targetBaseUrl
       Write-Host "OpenCode API became reachable at $targetBaseUrl"
       return @{ Port = $targetPort; BaseUrl = $targetBaseUrl }
     }
@@ -389,9 +485,11 @@ switch ($Action) {
       Stop-Process -Id $bridgeProc.ProcessId -Force -ErrorAction SilentlyContinue
       Write-Host "Stopped Bridge (PID $($bridgeProc.ProcessId)) via process scan."
     }
-    $openCodePort = [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096")
+    $runtimeTarget = Get-RuntimeTarget
+    $openCodePort = if ($runtimeTarget) { [int]$runtimeTarget.RuntimePort } else { [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096") }
     Stop-ManagedOpenCode
     Stop-OrphanOpenCodeServeOnPort -Port $openCodePort
+    Clear-RuntimeTarget
     exit 0
   }
   "restart" {
@@ -406,8 +504,16 @@ switch ($Action) {
     $Action = "start"
   }
   "status" {
-    $openCodePort = [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096")
-    $opencodeBaseUrl = Get-EnvValue -Name "OPENCODE_BASE_URL" -Default "http://127.0.0.1:$openCodePort"
+    $preferredPort = [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096")
+    $preferredBaseUrl = Get-EnvValue -Name "OPENCODE_BASE_URL" -Default "http://127.0.0.1:$preferredPort"
+    $runtimeTarget = Get-RuntimeTarget
+    if ($runtimeTarget) {
+      $openCodePort = [int]$runtimeTarget.RuntimePort
+      $opencodeBaseUrl = [string]$runtimeTarget.RuntimeBaseUrl
+    } else {
+      $openCodePort = $preferredPort
+      $opencodeBaseUrl = $preferredBaseUrl
+    }
     $bridgePid = Get-PidFromFile $BridgePidFile
     $openRunning = Test-OpenCodeApi $opencodeBaseUrl -or (Is-LocalPortListening $openCodePort)
     $bridgeProc = Get-BridgeProcess
@@ -417,6 +523,11 @@ switch ($Action) {
       Write-Host "OpenCode API: reachable ($opencodeBaseUrl)"
     } else {
       Write-Host "OpenCode API: unreachable ($opencodeBaseUrl)"
+    }
+
+    if ($runtimeTarget) {
+      Write-Host "OpenCode preferred target: $preferredBaseUrl"
+      Write-Host "OpenCode runtime target:   $opencodeBaseUrl"
     }
 
     $managedOpenCodePid = Get-PidFromFile $OpenCodePidFile
@@ -448,11 +559,14 @@ switch ($Action) {
   }
 }
 
-$openCodePort = [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096")
-$opencodeBaseUrl = Get-EnvValue -Name "OPENCODE_BASE_URL" -Default (Build-BaseUrl $openCodePort)
+$preferredPort = [int](Get-EnvValue -Name "OPENCODE_PORT" -Default "4096")
+$preferredBaseUrl = Get-EnvValue -Name "OPENCODE_BASE_URL" -Default (Build-BaseUrl $preferredPort)
+$runtimeTarget = Get-HealthyRuntimeTarget
+$openCodePort = if ($runtimeTarget) { [int]$runtimeTarget.Port } else { $preferredPort }
+$opencodeBaseUrl = if ($runtimeTarget) { [string]$runtimeTarget.BaseUrl } else { $preferredBaseUrl }
 $nodeCmd = (Get-Command node -ErrorAction Stop).Source
 
-$openCodeTarget = Start-OpenCodeIfNeeded -Port $openCodePort -BaseUrl $opencodeBaseUrl
+$openCodeTarget = Start-OpenCodeIfNeeded -PreferredPort $preferredPort -PreferredBaseUrl $preferredBaseUrl -Port $openCodePort -BaseUrl $opencodeBaseUrl
 if ($openCodeTarget -and $openCodeTarget.BaseUrl) {
   Write-Host "Using OpenCode target: $($openCodeTarget.BaseUrl)"
 }
@@ -473,7 +587,11 @@ if ($null -ne $bridgeProc) {
     -FilePath $nodeCmd `
     -ArgumentList @("--trace-uncaught", "src/main.js") `
     -OutLogPath $BridgeOutLog `
-    -ErrLogPath $BridgeErrLog
+    -ErrLogPath $BridgeErrLog `
+    -Environment @{
+      OPENCODE_BASE_URL = $openCodeTarget.BaseUrl
+      OPENCODE_PORT = [string]$openCodeTarget.Port
+    }
 }
 
 Start-Sleep -Seconds 2

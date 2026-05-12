@@ -21,7 +21,7 @@ const {
   TextInputStyle
 } = require("discord.js");
 
-const { loadConfig } = require("./config");
+const { loadConfig, buildOpencodeSpawnSpec } = require("./config");
 const { ChannelStateStore } = require("./state");
 const { OpencodeApi } = require("./opencode-api");
 const { commandBuilders, handleSlashCommand, compact, statusToText } = require("./commands");
@@ -710,6 +710,7 @@ function buildControlSystemPrompt() {
     "Supported tool payloads:",
     `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"list_sessions\",\"mode\":\"all|running|hot\",\"limit\":1-30,\"minutes\":1-240}`,
     `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"launch_session\",\"session\":\"ses_xxx or [n]\"}`,
+    `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"launch_new_session\",\"directory\":\"D:\\\\SomeProject\",\"title\":\"optional\"}`,
     `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"use_session\",\"session\":\"ses_xxx or [n]\"}`,
     `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"status\",\"session\":\"optional\"}`,
     `- ${BRIDGE_TOOL_PREFIX} {\"tool\":\"watch\",\"mode\":\"on|off\",\"session\":\"optional\"}`,
@@ -727,6 +728,7 @@ function buildControlHelpText() {
     "OpenCode control bridge tools:",
     "- list_sessions mode:all|running|hot limit:1-30 minutes:1-240",
     "- launch_session session:<id|[n]>",
+    "- launch_new_session directory:<abs_path> title:<optional>",
     "- use_session session:<id|[n]>",
     "- status session:<optional>",
     "- watch mode:on|off session:<optional>",
@@ -798,6 +800,15 @@ function detectDirectControlTool(text) {
       tool: "list_sessions",
       mode,
       limit: Number.isFinite(maybeNumber) ? maybeNumber : undefined
+    };
+  }
+
+  const launchNewMatch = input.match(/^(?:launch|open|start|create)\s+new\s+session\s+in\s+(.+?)(?:\s+title\s+(.+))?$/i);
+  if (launchNewMatch) {
+    return {
+      tool: "launch_new_session",
+      directory: launchNewMatch[1].trim(),
+      title: launchNewMatch[2] ? launchNewMatch[2].trim() : undefined
     };
   }
 
@@ -1061,18 +1072,19 @@ async function main() {
 
   const ensureSessionDirectoryCategory = async (controlChannel, directory) => {
     const missing = getMissingBotPermissions(controlChannel);
+    const name = categoryNameFromDirectory(directory, config.machineName || "Machine");
     if (missing.includes("ManageChannels")) {
       return {
         categoryId: controlChannel.parentId || undefined,
+        categoryName: name,
         warning: `Missing Discord permissions for category management: ${missing.join(", ")}`
       };
     }
     if (missing.includes("ManageRoles")) {
       logWarn("Missing Discord permission: ManageRoles (category mapping still enabled).");
     }
-    const name = categoryNameFromDirectory(directory, config.machineName || "Machine");
     const category = await ensureCategory(controlChannel.guild, name);
-    return { categoryId: category.id, warning: "" };
+    return { categoryId: category.id, categoryName: name, warning: "" };
   };
 
   let client;
@@ -1815,6 +1827,147 @@ async function main() {
     return `Launched ${sessionId} in <#${created.id}> (standby until first message).`;
   };
 
+  const extractSessionIdFromCliLine = (line) => {
+    const text = String(line || "").trim();
+    if (!text) {
+      return "";
+    }
+
+    try {
+      const parsed = JSON.parse(text);
+      return String(parsed?.sessionID || parsed?.sessionId || parsed?.part?.sessionID || "").trim();
+    } catch {
+      return "";
+    }
+  };
+
+  const createExternalSession = async (directory, title) => {
+    const targetDir = String(directory || "").trim();
+    if (!targetDir) {
+      throw new Error("Missing target directory.");
+    }
+
+    await fs.access(targetDir);
+
+    const args = ["run", "Respond with exactly: OK", "--dir", targetDir, "--format", "json"];
+    if (title) {
+      args.push("--title", String(title));
+    }
+
+    return new Promise((resolve, reject) => {
+      const spawnSpec = buildOpencodeSpawnSpec(config.opencodeCliPath, args, process.platform);
+      const child = spawn(spawnSpec.command, spawnSpec.args, {
+        cwd: config.workspaceDir,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        ...spawnSpec.options
+      });
+
+      let stdout = "";
+      let stderr = "";
+      let sessionId = "";
+      let done = false;
+
+      const finish = (fn, value) => {
+        if (done) {
+          return;
+        }
+        done = true;
+        clearTimeout(timer);
+        fn(value);
+      };
+
+      const timer = setTimeout(() => {
+        child.kill();
+        finish(reject, new Error(`Timed out creating session in ${targetDir}.`));
+      }, 120000);
+
+      child.stdout.on("data", (chunk) => {
+        const text = String(chunk);
+        stdout += text;
+        if (sessionId) {
+          return;
+        }
+        for (const line of text.split(/\r?\n/)) {
+          const next = extractSessionIdFromCliLine(line);
+          if (next) {
+            sessionId = next;
+            return;
+          }
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+
+      child.on("error", (error) => {
+        finish(reject, error);
+      });
+
+      child.on("close", (code) => {
+        if (code !== 0) {
+          finish(reject, new Error(stderr.trim() || stdout.trim() || `opencode exited with code ${code}`));
+          return;
+        }
+        if (!sessionId) {
+          finish(reject, new Error("External session create finished without a session id."));
+          return;
+        }
+        finish(resolve, sessionId);
+      });
+    });
+  };
+
+  const launchNewSessionToSubchannel = async (controlChannel, controlState, directory, title) => {
+    const targetDir = String(directory || "").trim();
+    if (!targetDir) {
+      return "Usage: launch_new_session directory:<abs_path> title:<optional>.";
+    }
+
+    await enqueueChannelMessage(controlChannel, `Starting launch_new_session for ${targetDir} ...`);
+
+    let sessionId;
+    try {
+      sessionId = await createExternalSession(targetDir, title);
+    } catch (error) {
+      return `External session create failed for ${targetDir}: ${error.message}`;
+    }
+
+    await enqueueChannelMessage(controlChannel, `Created OpenCode session ${sessionId} in ${targetDir}. Binding Discord channel ...`);
+
+    let session;
+    try {
+      session = await api.getSession(sessionId);
+    } catch (error) {
+      return `External session ${sessionId} was created but could not be fetched for binding: ${error.message}`;
+    }
+
+    const placement = await ensureSessionDirectoryCategory(controlChannel, session.directory || targetDir);
+    const bindResult = await launchSessionToSubchannel(controlChannel, controlState, sessionId);
+    if (bindResult.startsWith("Launched ")) {
+      return `${bindResult} Category: ${placement.categoryName || "(unknown)"}. Directory: ${session.directory || targetDir}.`;
+    }
+
+    return bindResult;
+  };
+
+  const executeBridgeToolWithReceipt = async (toolCall, controlChannel, controlState) => {
+    const toolName = String(toolCall?.tool || "").trim().toLowerCase() || "unknown";
+    if (toolName !== "launch_new_session") {
+      await enqueueChannelMessage(controlChannel, `Starting ${toolName} ...`);
+    }
+    try {
+      const result = await executeBridgeToolCall(toolCall, controlChannel, controlState);
+      await enqueueChannelMessage(controlChannel, `Completed ${toolName}: ${result}`);
+      return result;
+    } catch (error) {
+      const message = `Failed ${toolName}: ${error.message}`;
+      await enqueueChannelMessage(controlChannel, message);
+      return message;
+    }
+  };
+
   const executeBridgeToolCall = async (toolCall, controlChannel, controlState) => {
     if (!toolCall || typeof toolCall !== "object") {
       return "Tool call ignored: invalid payload.";
@@ -1858,6 +2011,12 @@ async function main() {
     if (toolName === "launch_session" || toolName === "launch") {
       const rawRef = String(args.session || args.ref || "").trim();
       return launchSessionToSubchannel(controlChannel, controlState, rawRef);
+    }
+
+    if (toolName === "launch_new_session" || toolName === "create_session") {
+      const directory = String(args.directory || args.dir || "").trim();
+      const title = String(args.title || "").trim();
+      return launchNewSessionToSubchannel(controlChannel, controlState, directory, title || undefined);
     }
 
     if (toolName === "use_session" || toolName === "use" || toolName === "select") {
@@ -1982,8 +2141,7 @@ async function main() {
         await enqueueChannelMessage(channel, `Bridge tool parse error: ${parseError}`);
       }
       for (const toolCall of parsed.calls) {
-        const result = await executeBridgeToolCall(toolCall, channel, state);
-        await enqueueChannelMessage(channel, result);
+        await executeBridgeToolWithReceipt(toolCall, channel, state);
       }
 
       if (!parsed.cleanText && parsed.calls.length === 0 && !summary.response) {
@@ -2515,7 +2673,36 @@ async function main() {
         cmd === "question_reply" ||
         cmd === "question_reject";
 
-        if (cmd === "stopall") {
+      if (cmd === "launch_new_session") {
+        if (!isAllowedInteraction(config, interaction, controlChannelId)) {
+          const text = controlChannelId
+            ? `Command /launch_new_session is only available in ${CONTROL_CHANNEL_LABEL}.`
+            : "Not authorized for this bridge.";
+          await interaction.reply({
+            content: text,
+            ephemeral: true
+          });
+          return;
+        }
+
+        const directory = String(interaction.options.getString("directory", true) || "").trim();
+        const title = String(interaction.options.getString("title") || "").trim();
+        const controlState = stateStore.get(interaction.channelId);
+
+        await interaction.reply({
+          content: `Queued /launch_new_session for ${directory}. Watch this channel for bridge receipts.`,
+          ephemeral: true
+        });
+
+        await executeBridgeToolWithReceipt({
+          tool: "launch_new_session",
+          directory,
+          title: title || undefined
+        }, interaction.channel, controlState);
+        return;
+      }
+
+      if (cmd === "stopall") {
         if (!isAllowedInteraction(config, interaction, controlChannelId)) {
           const text = controlChannelId
             ? `Command /stopall is only available in ${CONTROL_CHANNEL_LABEL}.`
@@ -2723,8 +2910,7 @@ async function main() {
 
         const directTool = detectDirectControlTool(content);
         if (directTool) {
-          const result = await executeBridgeToolCall(directTool, message.channel, controlState);
-          await enqueueChannelMessage(message.channel, result);
+          await executeBridgeToolWithReceipt(directTool, message.channel, controlState);
           return;
         }
 

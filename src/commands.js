@@ -215,6 +215,11 @@ function commandBuilders() {
       .setName("use")
       .setDescription("Bind this channel to a session")
       .addStringOption((option) => option.setName("session").setDescription("Session id or [n] from /sessions").setRequired(true)),
+    new SlashCommandBuilder()
+      .setName("launch_new_session")
+      .setDescription("Create and bind a new session in another directory")
+      .addStringOption((option) => option.setName("directory").setDescription("Absolute target directory").setRequired(true))
+      .addStringOption((option) => option.setName("title").setDescription("Optional session title")),
     new SlashCommandBuilder().setName("status").setDescription("Show selected session status"),
     new SlashCommandBuilder()
       .setName("watch")
@@ -282,6 +287,7 @@ function helpText() {
     "- /help",
     "- /sessions [mode] [limit] [minutes]",
     "- /use <session|[n]>",
+    "- /launch_new_session <directory> [title]",
     "- /status",
     "- /watch on|off",
     "- /activate",
@@ -403,6 +409,10 @@ async function handleSlashCommand(input) {
     }
     state.selectedSessionId = resolved.sessionId;
     return `Selected session: ${resolved.sessionId}`;
+  }
+
+  if (cmd === "launch_new_session") {
+    return "Use /launch_new_session from control center. The bridge will create the external session, create/reuse the correct directory category, and bind the new channel.";
   }
 
   if (cmd === "status") {
